@@ -9,7 +9,7 @@
 # How it keeps the live app safe:
 #   check   runs the app's own checks and builds its image, with no cloud credentials.
 #   deploy  never runs app code. It pushes that image, starts it as a new revision that
-#           takes no traffic, checks the revision answers /healthz with this commit, then
+#           takes no traffic, checks the revision answers /health with this commit, then
 #           moves traffic to it and checks the live address. If any step fails, the
 #           revision that was serving keeps serving (or is put back, if the switch was made).
 name: Deploy an Ops app
@@ -85,12 +85,12 @@ jobs:
           docker run -d --name smoke -p 8080:8080 -e APP_NAME=smoke -e APP_COMMIT="$GITHUB_SHA" "app:$GITHUB_SHA" >/dev/null
           body=""
           for _ in $(seq 1 30); do
-            body="$(curl -fsS http://localhost:8080/healthz 2>/dev/null)" && break
+            body="$(curl -fsS http://localhost:8080/health 2>/dev/null)" && break
             sleep 1
           done
-          echo "healthz answered: ${body:-nothing}"
+          echo "/health answered: ${body:-nothing}"
           if [ "$(printf '%s' "$body" | jq -r '.commit // empty' 2>/dev/null)" != "$GITHUB_SHA" ]; then
-            echo "::error title=The app didn't start::The image built, but the app inside it never answered /healthz. Nothing was deployed. The app's own output is below; the last lines usually name the error."
+            echo "::error title=The app didn't start::The image built, but the app inside it never answered /health. Nothing was deployed. The app's own output is below; the last lines usually name the error."
             docker logs smoke 2>&1 | tail -n 60
             exit 1
           fi
@@ -262,7 +262,7 @@ jobs:
             --memory 512Mi
             --min-instances 0
             --max-instances 3
-            --startup-probe "httpGet.path=/healthz,httpGet.port=8080,periodSeconds=2,failureThreshold=30,timeoutSeconds=2"
+            --startup-probe "httpGet.path=/health,httpGet.port=8080,periodSeconds=2,failureThreshold=30,timeoutSeconds=2"
             --quiet
           )
           if [ -n "$SECRETS" ]; then
@@ -286,6 +286,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Check the new version answers with this commit
+        id: candidate
         env:
           FIRST: ${{ steps.revision.outputs.first }}
         run: |
@@ -295,13 +296,22 @@ jobs:
           else
             url="$(printf '%s' "$svc" | jq -r '[.status.traffic[]? | select(.tag == "candidate") | .url][0] // empty')"
           fi
-          echo "Checking $url/healthz"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Checking $url/health"
           for _ in $(seq 1 20); do
-            commit="$(curl -fsS "$url/healthz" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true)"
+            rm -f "$RUNNER_TEMP/health.json"
+            code="$(curl -sS -o "$RUNNER_TEMP/health.json" -w '%{http_code}' "$url/health" 2>/dev/null || true)"
+            commit="$(jq -r '.commit // empty' "$RUNNER_TEMP/health.json" 2>/dev/null || true)"
             [ "$commit" = "$GITHUB_SHA" ] && { echo "It answers with commit ${GITHUB_SHA:0:7}."; exit 0; }
             sleep 3
           done
-          echo "::error title=The new version didn't answer::It started, but $url/healthz never answered with commit ${GITHUB_SHA:0:7} (last answer: ${commit:-none}). Traffic was not moved, so the live version is unchanged. Run the 'Status and logs' workflow to see what the app printed."
+          seen="${commit:0:7}"
+          last="HTTP ${code:-000}, commit ${seen:-none}"
+          if [ "$FIRST" = "true" ]; then
+            echo "::error title=The new app didn't answer::This is the app's first deploy. It started at $url, but /health never answered with commit ${GITHUB_SHA:0:7} (last answer: $last), so treat the app as not working yet. Run the 'Status and logs' workflow to see what the app printed."
+          else
+            echo "::error title=The new version didn't answer::It started, but $url/health never answered with commit ${GITHUB_SHA:0:7} (last answer: $last). Traffic was not moved, so the live version is unchanged. Run the 'Status and logs' workflow to see what the app printed."
+          fi
           exit 1
 
       - name: Move traffic to the new version
@@ -316,18 +326,22 @@ jobs:
           url="$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')"
           echo "url=$url" >> "$GITHUB_OUTPUT"
           for _ in $(seq 1 20); do
-            commit="$(curl -fsS "$url/healthz" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true)"
+            rm -f "$RUNNER_TEMP/health.json"
+            code="$(curl -sS -o "$RUNNER_TEMP/health.json" -w '%{http_code}' "$url/health" 2>/dev/null || true)"
+            commit="$(jq -r '.commit // empty' "$RUNNER_TEMP/health.json" 2>/dev/null || true)"
             if [ "$commit" = "$GITHUB_SHA" ]; then
               echo "::notice title=Live::$url is serving commit ${GITHUB_SHA:0:7} (revision ${{ steps.revision.outputs.name }})"
               exit 0
             fi
             sleep 3
           done
+          seen="${commit:0:7}"
+          last="HTTP ${code:-000}, commit ${seen:-none}"
           if [ -n "$PREVIOUS" ]; then
             gcloud run services update-traffic "$SERVICE" --region "$REGION" --to-revisions "$PREVIOUS=100" --quiet
-            echo "::error title=Put the previous version back::The live address didn't answer with the new commit, so traffic went back to $PREVIOUS. Run the 'Status and logs' workflow to see what happened."
+            echo "::error title=Put the previous version back::The live address didn't answer with the new commit (last answer: $last), so traffic went back to $PREVIOUS. Run the 'Status and logs' workflow to see what happened."
           else
-            echo "::error title=The app isn't answering::This was its first deploy and $url/healthz doesn't answer with commit ${GITHUB_SHA:0:7}. Run the 'Status and logs' workflow to see what the app printed."
+            echo "::error title=The app isn't answering::This was its first deploy and $url/health doesn't answer with commit ${GITHUB_SHA:0:7} (last answer: $last). Run the 'Status and logs' workflow to see what the app printed."
           fi
           exit 1
 
@@ -339,6 +353,8 @@ jobs:
           PREVIOUS: ${{ steps.revision.outputs.previous }}
           IMAGE: ${{ steps.image.outputs.digest }}
           OUTCOME: ${{ steps.live.outcome }}
+          FIRST: ${{ steps.revision.outputs.first }}
+          NEW_URL: ${{ steps.candidate.outputs.url }}
         run: |
           {
             if [ "$OUTCOME" = "success" ]; then
@@ -358,6 +374,8 @@ jobs:
               echo
               if [ -n "$PREVIOUS" ]; then
                 echo "The live version is unchanged: \`$PREVIOUS\` is still serving."
+              elif [ "$FIRST" = "true" ]; then
+                echo "This was the app's first deploy. It now exists at ${NEW_URL:-its Cloud Run address} but didn't pass the check, so treat it as not working yet."
               else
                 echo "Nothing about the live app changed."
               fi

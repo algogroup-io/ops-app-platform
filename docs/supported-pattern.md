@@ -50,6 +50,15 @@ looked after the same way.
 | Pull requests from forks get no checks | Doesn't apply. Each Ops app is its own repository that its owner pushes to directly, so checks run on every push |
 | Write access to sheets | Not needed: apps read Rosetta, not sheets. An app that needs a sheet is a separate scope item |
 
+## Checked against Google Cloud's rules (4 Nov 2026)
+
+Algo's Google Cloud organisation only lets its own accounts be given access to anything. That rules
+out the usual way of making a Cloud Run app public, which is granting access to everyone. Google's
+documented answer for this case is to switch off Cloud Run's own sign-in check, and that is what
+the deploy does: the app's Rosetta sign-in is the only gate. The rule that would force Cloud Run's
+check back on is not in force. The same organisation rule still allows the deploy account and
+GitHub's sign-in, because both belong to a project inside the organisation.
+
 ## Prerequisites per person
 
 | Who | Needs |

@@ -35,6 +35,7 @@ seconds, and nothing is rebuilt. Fix the problem, then push: the next deploy rep
 | "Rosetta didn't accept that username and password" | The Rosetta login is wrong or disabled. Try it in Rosetta itself |
 | "Rosetta isn't answering" | Rosetta is down or slow. Nothing to fix in the app |
 | "Rosetta has no product with SKU …" | Exactly that: check the SKU in Rosetta |
+| Google's "Error 404 (Not Found)!!1", with a robot | The address ends in `z`. Cloud Run answers some of those itself, so they never reach the app. Rename the page; the template's tests catch this |
 
 ## Where to look
 

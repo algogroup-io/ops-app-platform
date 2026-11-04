@@ -57,7 +57,7 @@ jobs:
           fi
           url="$(printf '%s' "$svc" | jq -r '.status.url')"
           live="$(printf '%s' "$svc" | jq -r '[.status.traffic[]? | select(.percent == 100) | .revisionName][0] // "?"')"
-          health="$(curl -fsS --max-time 15 "$url/healthz" 2>/dev/null || echo 'no answer')"
+          health="$(curl -fsS --max-time 15 "$url/health" 2>/dev/null || echo 'no answer')"
           revisions="$(gcloud run revisions list --service "$SERVICE" --region "$REGION" --format=json \
             | jq -r 'sort_by(.metadata.creationTimestamp) | reverse | .[0:10] | .[] | [.metadata.name, .metadata.creationTimestamp[0:16],
                     (([.status.conditions[]? | select(.type == "Ready") | .status][0]) // "?"),
@@ -69,7 +69,7 @@ jobs:
             echo "|---|---|"
             echo "| Address | $url |"
             echo "| Live version | \`$live\` |"
-            echo "| /healthz says | \`$health\` |"
+            echo "| /health says | \`$health\` |"
             echo
             echo "### Versions (newest first)"
             echo

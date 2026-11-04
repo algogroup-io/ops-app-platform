@@ -107,14 +107,14 @@ jobs:
           url="$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')"
           echo "url=$url" >> "$GITHUB_OUTPUT"
           for _ in $(seq 1 20); do
-            seen="$(curl -fsS "$url/healthz" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true)"
+            seen="$(curl -fsS "$url/health" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true)"
             if [ "$seen" = "$COMMIT" ]; then
               echo "::notice title=Rolled back::$url is serving commit ${COMMIT:0:7} again (${{ steps.choose.outputs.target }})"
               exit 0
             fi
             sleep 3
           done
-          echo "::error title=Not answering::Traffic moved to ${{ steps.choose.outputs.target }}, but $url/healthz isn't answering with commit ${COMMIT:0:7}. Run the 'Status and logs' workflow."
+          echo "::error title=Not answering::Traffic moved to ${{ steps.choose.outputs.target }}, but $url/health isn't answering with commit ${COMMIT:0:7}. Run the 'Status and logs' workflow."
           exit 1
 
       - name: Write the summary
