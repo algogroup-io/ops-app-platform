@@ -1,0 +1,96 @@
+# Shows an Ops app's status and recent logs, without the Google Cloud console:
+# its address, which version is live, the versions it can roll back to, and what
+# the app printed lately, warnings and errors first. Each app calls this from its
+# .github/workflows/status.yml, which has a "Run workflow" button in GitHub.
+name: Status and logs of an Ops app
+
+on:
+  workflow_call:
+    inputs:
+      hours:
+        description: How many hours of logs to show
+        type: number
+        default: 24
+
+env:
+  PROJECT_ID: rosetta-ims-prod
+  REGION: asia-east2
+  WORKLOAD_IDENTITY_PROVIDER: projects/982891568519/locations/global/workloadIdentityPools/github-actions/providers/github
+  DEPLOYER: ops-apps-deployer@rosetta-ims-prod.iam.gserviceaccount.com
+
+jobs:
+  status:
+    name: Status and logs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Sign in to Google Cloud (GitHub proves who it is; no stored keys)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.DEPLOYER }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Status, versions and logs
+        env:
+          HOURS: ${{ inputs.hours }}
+        run: |
+          set -uo pipefail
+          SERVICE="${GITHUB_REPOSITORY#*/}"
+          out="$GITHUB_STEP_SUMMARY"
+          if ! svc="$(gcloud run services describe "$SERVICE" --region "$REGION" --format=json 2>/dev/null)"; then
+            echo "## $SERVICE has not been deployed yet" >> "$out"
+            echo "Push to main to deploy it." >> "$out"
+            exit 0
+          fi
+          url="$(printf '%s' "$svc" | jq -r '.status.url')"
+          live="$(printf '%s' "$svc" | jq -r '[.status.traffic[]? | select(.percent == 100) | .revisionName][0] // "?"')"
+          health="$(curl -fsS --max-time 15 "$url/healthz" 2>/dev/null || echo 'no answer')"
+          revisions="$(gcloud run revisions list --service "$SERVICE" --region "$REGION" --limit 10 --format=json \
+            | jq -r '.[] | [.metadata.name, .metadata.creationTimestamp[0:16],
+                    (([.status.conditions[]? | select(.type == "Ready") | .status][0]) // "?"),
+                    (([.spec.containers[0].env[]? | select(.name == "APP_COMMIT") | .value][0] // "")[0:7])] | @tsv')"
+          {
+            echo "## $SERVICE"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Address | $url |"
+            echo "| Live version | \`$live\` |"
+            echo "| /healthz says | \`$health\` |"
+            echo
+            echo "### Versions (newest first)"
+            echo
+            echo "| Revision | Created (UTC) | Ready | Commit | |"
+            echo "|---|---|---|---|---|"
+            printf '%s\n' "$revisions" | while IFS=$'\t' read -r name created ready commit; do
+              [ -n "$name" ] || continue
+              mark=""; [ "$name" = "$live" ] && mark="**live**"
+              echo "| \`$name\` | $created | $ready | \`$commit\` | $mark |"
+            done
+            echo
+            echo "To put one of these back: **Actions → Roll back → Run workflow**, and paste its revision name."
+          } >> "$out"
+
+          filter="resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"$SERVICE\""
+          render='.[] | [.timestamp[0:19], .severity, .resource.labels.revision_name,
+                  (.textPayload // .jsonPayload.message // (if .httpRequest then "\(.httpRequest.requestMethod) \(.httpRequest.requestUrl) → \(.httpRequest.status)" else "" end))] | @tsv'
+          problems="$(gcloud logging read "$filter AND severity>=WARNING" --freshness "${HOURS}h" --limit 50 --format=json | jq -r "$render")"
+          recent="$(gcloud logging read "$filter" --freshness "${HOURS}h" --limit 40 --format=json | jq -r "$render")"
+          {
+            echo
+            echo "### Warnings and errors, last $HOURS hours (newest first)"
+            echo
+            if [ -n "$problems" ]; then echo '```'; printf '%s\n' "$problems"; echo '```'; else echo "None."; fi
+            echo
+            echo "### Everything, last $HOURS hours (newest 40 lines)"
+            echo
+            if [ -n "$recent" ]; then echo '```'; printf '%s\n' "$recent"; echo '```'; else echo "Nothing logged."; fi
+          } >> "$out"
+          echo "Status written to the run summary: $url"

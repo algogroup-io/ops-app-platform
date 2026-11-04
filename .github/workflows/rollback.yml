@@ -1,0 +1,140 @@
+# Puts an earlier version of an Ops app back live. Each app calls this from its
+# .github/workflows/rollback.yml, which has a "Run workflow" button in GitHub.
+#
+# It only moves traffic: the earlier revision is still there from when it was
+# deployed, so going back takes seconds and builds nothing. The next push to main
+# deploys as normal and takes over again.
+name: Roll back an Ops app
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        description: Revision to put back. Empty means the one before the version that is live now.
+        type: string
+        default: ""
+
+env:
+  PROJECT_ID: rosetta-ims-prod
+  REGION: asia-east2
+  WORKLOAD_IDENTITY_PROVIDER: projects/982891568519/locations/global/workloadIdentityPools/github-actions/providers/github
+  DEPLOYER: ops-apps-deployer@rosetta-ims-prod.iam.gserviceaccount.com
+
+jobs:
+  rollback:
+    name: Roll back
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: deploy-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Sign in to Google Cloud (GitHub proves who it is; no stored keys)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.DEPLOYER }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Choose the version to put back
+        id: choose
+        env:
+          WANTED: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          SERVICE="${GITHUB_REPOSITORY#*/}"
+          echo "service=$SERVICE" >> "$GITHUB_OUTPUT"
+          if ! svc="$(gcloud run services describe "$SERVICE" --region "$REGION" --format=json 2>/dev/null)"; then
+            echo "::error title=Nothing to roll back::$SERVICE has never been deployed."
+            exit 1
+          fi
+          current="$(printf '%s' "$svc" | jq -r '[.status.traffic[]? | select(.percent == 100) | .revisionName][0] // empty')"
+          revisions="$(gcloud run revisions list --service "$SERVICE" --region "$REGION" --format=json \
+            | jq '[.[] | {name: .metadata.name, created: .metadata.creationTimestamp,
+                         ready: ([.status.conditions[]? | select(.type == "Ready") | .status][0] == "True"),
+                         commit: ([.spec.containers[0].env[]? | select(.name == "APP_COMMIT") | .value][0] // "")}]
+                   | sort_by(.created) | reverse')"
+          if [ -n "$WANTED" ]; then
+            target="$(printf '%s' "$revisions" | jq -r --arg w "$WANTED" '[.[] | select(.name == $w and .ready)][0].name // empty')"
+            if [ -z "$target" ]; then
+              echo "::error title=No such version::$WANTED isn't a ready revision of $SERVICE. The 'Status and logs' workflow lists the revisions you can pick."
+              exit 1
+            fi
+          else
+            created="$(printf '%s' "$revisions" | jq -r --arg c "$current" '[.[] | select(.name == $c) | .created][0] // empty')"
+            target="$(printf '%s' "$revisions" | jq -r --arg c "$current" --arg t "$created" \
+              '[.[] | select(.ready and .name != $c and ($t == "" or .created < $t))][0].name // empty')"
+            if [ -z "$target" ]; then
+              echo "::error title=No earlier version::There is no earlier ready version of $SERVICE to go back to."
+              exit 1
+            fi
+          fi
+          if [ "$target" = "$current" ]; then
+            echo "::error title=Already live::$target is the version that is live now."
+            exit 1
+          fi
+          commit="$(printf '%s' "$revisions" | jq -r --arg t "$target" '[.[] | select(.name == $t) | .commit][0]')"
+          {
+            echo "current=$current"
+            echo "target=$target"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
+          echo "Going from ${current:-?} back to $target (commit ${commit:0:7})."
+
+      - name: Move traffic back
+        run: >
+          gcloud run services update-traffic "${{ steps.choose.outputs.service }}" --region "$REGION"
+          --to-revisions "${{ steps.choose.outputs.target }}=100" --quiet
+
+      - name: Check the live address
+        id: live
+        env:
+          SERVICE: ${{ steps.choose.outputs.service }}
+          COMMIT: ${{ steps.choose.outputs.commit }}
+        run: |
+          url="$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          for _ in $(seq 1 20); do
+            seen="$(curl -fsS "$url/healthz" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true)"
+            if [ "$seen" = "$COMMIT" ]; then
+              echo "::notice title=Rolled back::$url is serving commit ${COMMIT:0:7} again (${{ steps.choose.outputs.target }})"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error title=Not answering::Traffic moved to ${{ steps.choose.outputs.target }}, but $url/healthz isn't answering with commit ${COMMIT:0:7}. Run the 'Status and logs' workflow."
+          exit 1
+
+      - name: Write the summary
+        if: always()
+        env:
+          SERVICE: ${{ steps.choose.outputs.service }}
+          URL: ${{ steps.live.outputs.url }}
+          FROM: ${{ steps.choose.outputs.current }}
+          TO: ${{ steps.choose.outputs.target }}
+          COMMIT: ${{ steps.choose.outputs.commit }}
+          OUTCOME: ${{ steps.live.outcome }}
+        run: |
+          {
+            if [ "$OUTCOME" = "success" ]; then
+              echo "## ↩️ $SERVICE rolled back"
+              echo
+              echo "| | |"
+              echo "|---|---|"
+              echo "| Address | $URL |"
+              echo "| Now live | \`$TO\` (commit \`${COMMIT:0:7}\`) |"
+              echo "| Taken off | \`$FROM\` |"
+              echo
+              echo "The next push to main deploys as usual and replaces this version."
+            else
+              echo "## ❌ Roll back didn't finish"
+              echo
+              echo "The step with the red cross says why."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

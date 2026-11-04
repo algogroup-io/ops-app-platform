@@ -1,0 +1,361 @@
+# Deploys an Ops app to Cloud Run. Each app calls this from its own
+# .github/workflows/deploy.yml, so nothing about deploying lives in the app.
+#
+# Who can use it: any repository in algo-tech-projects. Google Cloud only gives
+# credentials to jobs defined in this repository's workflows (the identity pool
+# checks job_workflow_ref), so an app cannot use the deploy identity for anything
+# except the steps below.
+#
+# How it keeps the live app safe:
+#   check   runs the app's own checks and builds its image, with no cloud credentials.
+#   deploy  never runs app code. It pushes that image, starts it as a new revision that
+#           takes no traffic, checks the revision answers /healthz with this commit, then
+#           moves traffic to it and checks the live address. If any step fails, the
+#           revision that was serving keeps serving (or is put back, if the switch was made).
+name: Deploy an Ops app
+
+on:
+  workflow_call:
+    inputs:
+      deploy:
+        description: Deploy after the checks pass. False runs the checks only, for pull requests.
+        type: boolean
+        default: true
+
+env:
+  PROJECT_ID: rosetta-ims-prod
+  REGION: asia-east2
+  REGISTRY: asia-east2-docker.pkg.dev/rosetta-ims-prod/ops-apps
+  WORKLOAD_IDENTITY_PROVIDER: projects/982891568519/locations/global/workloadIdentityPools/github-actions/providers/github
+  DEPLOYER: ops-apps-deployer@rosetta-ims-prod.iam.gserviceaccount.com
+  RUNTIME: ops-apps-runtime@rosetta-ims-prod.iam.gserviceaccount.com
+
+jobs:
+  check:
+    name: Check and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      service: ${{ steps.name.outputs.service }}
+    steps:
+      - name: Get the app's code
+        uses: actions/checkout@v7
+
+      - name: Work out the app's name
+        id: name
+        run: |
+          service="${GITHUB_REPOSITORY#*/}"
+          if ! printf '%s' "$service" | grep -Eq '^[a-z][a-z0-9-]{1,38}[a-z0-9]$'; then
+            echo "::error title=This repository's name can't be an app name::'$service' must be lowercase letters, digits and hyphens, 3-40 characters. Make apps with scripts/new-app.sh, which names them for you."
+            exit 1
+          fi
+          echo "service=$service" >> "$GITHUB_OUTPUT"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.11.2"
+          enable-cache: true
+
+      - name: Install the app's libraries
+        run: |
+          if ! uv sync --locked; then
+            echo "::error title=uv.lock is out of date::pyproject.toml and uv.lock disagree. Run 'uv lock' on your computer, commit uv.lock, and push again."
+            exit 1
+          fi
+
+      - name: Run the app's checks (scripts/check.sh)
+        run: |
+          if ! ./scripts/check.sh; then
+            echo "::error title=The app's checks failed::Nothing was deployed; the live version is unchanged. The lines above say which check failed. Run scripts/check.sh on your computer to reproduce it."
+            exit 1
+          fi
+
+      - name: Build the image
+        run: |
+          if ! docker build --pull -t "app:$GITHUB_SHA" .; then
+            echo "::error title=The image didn't build::Nothing was deployed; the live version is unchanged. The build output above shows the failing line, usually a library in pyproject.toml or a change to the Dockerfile."
+            exit 1
+          fi
+
+      - name: Start the image and check it answers
+        run: |
+          docker run -d --name smoke -p 8080:8080 -e APP_NAME=smoke -e APP_COMMIT="$GITHUB_SHA" "app:$GITHUB_SHA" >/dev/null
+          body=""
+          for _ in $(seq 1 30); do
+            body="$(curl -fsS http://localhost:8080/healthz 2>/dev/null)" && break
+            sleep 1
+          done
+          echo "healthz answered: ${body:-nothing}"
+          if [ "$(printf '%s' "$body" | jq -r '.commit // empty' 2>/dev/null)" != "$GITHUB_SHA" ]; then
+            echo "::error title=The app didn't start::The image built, but the app inside it never answered /healthz. Nothing was deployed. The app's own output is below; the last lines usually name the error."
+            docker logs smoke 2>&1 | tail -n 60
+            exit 1
+          fi
+
+      - name: Keep the image for the deploy
+        if: inputs.deploy && github.ref == 'refs/heads/main'
+        run: docker save "app:$GITHUB_SHA" | gzip -1 > image.tar.gz
+
+      - name: Hand the image to the deploy job
+        if: inputs.deploy && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: image
+          path: image.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+  deploy:
+    name: Deploy to Cloud Run
+    needs: check
+    if: inputs.deploy && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: deploy-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      SERVICE: ${{ needs.check.outputs.service }}
+    steps:
+      - name: Get the app's settings files (no app code runs in this job)
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: deploy
+
+      - name: Read the app's settings (deploy/app.env, deploy/secrets.env)
+        id: settings
+        run: |
+          python3 - <<'PY'
+          # The same rules as scripts/validate_config.py in ops-app-template. Keep them in step.
+          import json, os, re, sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+          SECRET_REF = re.compile(r"^[A-Za-z0-9_-]{1,255}(:(latest|[0-9]+))?$")
+          RESERVED = {"PORT", "K_SERVICE", "K_REVISION", "K_CONFIGURATION", "APP_NAME", "APP_COMMIT", "APP_DEPLOYED_AT"}
+          SECRET_WORDS = ("PASSWORD", "SECRET", "TOKEN", "API_KEY", "PRIVATE_KEY", "CREDENTIAL")
+          problems = []
+
+          def read(path):
+              values = {}
+              if not path.exists():
+                  return values
+              for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  where = f"{path.as_posix()} line {number}"
+                  if "=" not in line:
+                      problems.append(f"{where}: expected NAME=value, got {line!r}")
+                      continue
+                  key, value = (part.strip() for part in line.split("=", 1))
+                  if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                      value = value[1:-1]
+                  if not KEY.match(key):
+                      problems.append(f"{where}: {key!r} must be CAPITALS, digits and _ only, starting with a letter")
+                  elif key in RESERVED:
+                      problems.append(f"{where}: {key} is set by the deploy itself; pick another name")
+                  elif key in values:
+                      problems.append(f"{where}: {key} is set twice in this file")
+                  elif len(value) > 4096:
+                      problems.append(f"{where}: the value of {key} is longer than 4096 characters")
+                  else:
+                      values[key] = value
+              return values
+
+          settings = read(Path("deploy/app.env"))
+          secrets = read(Path("deploy/secrets.env"))
+          for key in settings:
+              if any(word in key for word in SECRET_WORDS):
+                  problems.append(f"deploy/app.env: {key} looks like a secret. Secrets never go in Git: put "
+                                  f"{key}=<secret name> in deploy/secrets.env and ask an engineer to store the value.")
+          for key, ref in secrets.items():
+              if not SECRET_REF.match(ref):
+                  problems.append(f"deploy/secrets.env: {key} must name a secret (like ops-my-app-slack-url), not contain its value")
+              if key in settings:
+                  problems.append(f"{key} is in both deploy/app.env and deploy/secrets.env; keep one")
+          if problems:
+              for problem in problems:
+                  print(f"::error title=Settings problem::{problem}")
+              sys.exit(1)
+
+          settings.update(
+              APP_NAME=os.environ["SERVICE"],
+              APP_COMMIT=os.environ["GITHUB_SHA"],
+              APP_DEPLOYED_AT=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          )
+          # JSON strings are valid YAML, so every value stays a string.
+          env_file = Path(os.environ["RUNNER_TEMP"]) / "env.yaml"
+          env_file.write_text("".join(f"{k}: {json.dumps(v)}\n" for k, v in settings.items()))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("secrets=" + ",".join(f"{k}={v if ':' in v else v + ':latest'}" for k, v in secrets.items()) + "\n")
+          print(f"{len(settings)} setting(s), {len(secrets)} secret reference(s)")
+          PY
+
+      - name: Get the image from the check job
+        uses: actions/download-artifact@v8
+        with:
+          name: image
+
+      - name: Load the image
+        run: gunzip -c image.tar.gz | docker load
+
+      - name: Sign in to Google Cloud (GitHub proves who it is; no stored keys)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.DEPLOYER }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Confirm the Google Cloud project and access
+        run: |
+          gcloud config set project "$PROJECT_ID" --quiet
+          if ! gcloud artifacts repositories describe ops-apps --location "$REGION" --format='value(name)' >/dev/null; then
+            echo "::error title=No access to Google Cloud::The deploy identity can't reach the ops-apps image store in $PROJECT_ID. Nothing was deployed. An engineer needs to run infra/bootstrap-gcp.sh in ops-app-platform."
+            exit 1
+          fi
+
+      - name: Push the image
+        id: image
+        run: |
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          ref="$REGISTRY/$SERVICE:$GITHUB_SHA"
+          docker tag "app:$GITHUB_SHA" "$ref"
+          docker push --quiet "$ref"
+          echo "digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$ref")" >> "$GITHUB_OUTPUT"
+
+      - name: Start the new version beside the live one
+        id: revision
+        env:
+          SECRETS: ${{ steps.settings.outputs.secrets }}
+          IMAGE: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          before="$(gcloud run services describe "$SERVICE" --region "$REGION" --format=json 2>/dev/null || true)"
+          suffix="r${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:7}"
+          args=(
+            --image "$IMAGE"
+            --region "$REGION"
+            --service-account "$RUNTIME"
+            --no-invoker-iam-check
+            --env-vars-file "$RUNNER_TEMP/env.yaml"
+            --labels "managed-by=ops-app-platform,commit-sha=$GITHUB_SHA"
+            --revision-suffix "$suffix"
+            --port 8080
+            --cpu 1
+            --memory 512Mi
+            --min-instances 0
+            --max-instances 3
+            --startup-probe "httpGet.path=/healthz,httpGet.port=8080,periodSeconds=2,failureThreshold=30,timeoutSeconds=2"
+            --quiet
+          )
+          if [ -n "$SECRETS" ]; then
+            args+=(--set-secrets "$SECRETS")
+          elif [ -n "$before" ]; then
+            args+=(--clear-secrets)
+          fi
+          previous=""
+          if [ -n "$before" ]; then
+            previous="$(printf '%s' "$before" | jq -r '[.status.traffic[]? | select(.percent == 100) | .revisionName][0] // empty')"
+            echo "Live now: ${previous:-unknown}. Starting $SERVICE-$suffix with no traffic."
+            gcloud run deploy "$SERVICE" "${args[@]}" --no-traffic --tag candidate
+          else
+            echo "$SERVICE has never been deployed. Creating it."
+            gcloud run deploy "$SERVICE" "${args[@]}"
+          fi
+          {
+            echo "name=$SERVICE-$suffix"
+            echo "previous=$previous"
+            echo "first=$([ -n "$before" ] && echo false || echo true)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check the new version answers with this commit
+        env:
+          FIRST: ${{ steps.revision.outputs.first }}
+        run: |
+          svc="$(gcloud run services describe "$SERVICE" --region "$REGION" --format=json)"
+          if [ "$FIRST" = "true" ]; then
+            url="$(printf '%s' "$svc" | jq -r '.status.url')"
+          else
+            url="$(printf '%s' "$svc" | jq -r '[.status.traffic[]? | select(.tag == "candidate") | .url][0] // empty')"
+          fi
+          echo "Checking $url/healthz"
+          for _ in $(seq 1 20); do
+            commit="$(curl -fsS "$url/healthz" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true)"
+            [ "$commit" = "$GITHUB_SHA" ] && { echo "It answers with commit ${GITHUB_SHA:0:7}."; exit 0; }
+            sleep 3
+          done
+          echo "::error title=The new version didn't answer::It started, but $url/healthz never answered with commit ${GITHUB_SHA:0:7} (last answer: ${commit:-none}). Traffic was not moved, so the live version is unchanged. Run the 'Status and logs' workflow to see what the app printed."
+          exit 1
+
+      - name: Move traffic to the new version
+        if: steps.revision.outputs.first == 'false'
+        run: gcloud run services update-traffic "$SERVICE" --region "$REGION" --to-revisions "${{ steps.revision.outputs.name }}=100" --quiet
+
+      - name: Check the live address
+        id: live
+        env:
+          PREVIOUS: ${{ steps.revision.outputs.previous }}
+        run: |
+          url="$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          for _ in $(seq 1 20); do
+            commit="$(curl -fsS "$url/healthz" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true)"
+            if [ "$commit" = "$GITHUB_SHA" ]; then
+              echo "::notice title=Live::$url is serving commit ${GITHUB_SHA:0:7} (revision ${{ steps.revision.outputs.name }})"
+              exit 0
+            fi
+            sleep 3
+          done
+          if [ -n "$PREVIOUS" ]; then
+            gcloud run services update-traffic "$SERVICE" --region "$REGION" --to-revisions "$PREVIOUS=100" --quiet
+            echo "::error title=Put the previous version back::The live address didn't answer with the new commit, so traffic went back to $PREVIOUS. Run the 'Status and logs' workflow to see what happened."
+          else
+            echo "::error title=The app isn't answering::This was its first deploy and $url/healthz doesn't answer with commit ${GITHUB_SHA:0:7}. Run the 'Status and logs' workflow to see what the app printed."
+          fi
+          exit 1
+
+      - name: Write the summary
+        if: always()
+        env:
+          URL: ${{ steps.live.outputs.url }}
+          REVISION: ${{ steps.revision.outputs.name }}
+          PREVIOUS: ${{ steps.revision.outputs.previous }}
+          IMAGE: ${{ steps.image.outputs.digest }}
+          OUTCOME: ${{ steps.live.outcome }}
+        run: |
+          {
+            if [ "$OUTCOME" = "success" ]; then
+              echo "## ✅ $SERVICE is live"
+              echo
+              echo "| | |"
+              echo "|---|---|"
+              echo "| Address | $URL |"
+              echo "| Commit | \`${GITHUB_SHA:0:7}\` |"
+              echo "| Revision | \`$REVISION\` |"
+              [ -n "$PREVIOUS" ] && echo "| Replaced | \`$PREVIOUS\` |"
+              echo "| Image | \`$IMAGE\` |"
+              echo
+              [ -n "$PREVIOUS" ] && echo "To undo this deploy: **Actions → Roll back → Run workflow**. It puts \`$PREVIOUS\` back."
+            else
+              echo "## ❌ $SERVICE was not deployed"
+              echo
+              if [ -n "$PREVIOUS" ]; then
+                echo "The live version is unchanged: \`$PREVIOUS\` is still serving."
+              else
+                echo "Nothing about the live app changed."
+              fi
+              echo
+              echo "The step with the red cross says what went wrong. Run **scripts/doctor.sh** on your computer, or the **Status and logs** workflow here, to look further."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
