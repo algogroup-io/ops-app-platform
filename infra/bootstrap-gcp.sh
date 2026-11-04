@@ -34,8 +34,11 @@ deployer="$DEPLOYER@$PROJECT.iam.gserviceaccount.com"
 runtime="$RUNTIME@$PROJECT.iam.gserviceaccount.com"
 
 step "APIs"
-g services enable run.googleapis.com artifactregistry.googleapis.com iamcredentials.googleapis.com \
-  sts.googleapis.com secretmanager.googleapis.com logging.googleapis.com
+# IAM, Resource Manager, IAM Credentials and Security Token Service are what Workload Identity
+# Federation needs; a project that has never used IAM has them all switched off.
+g services enable iam.googleapis.com cloudresourcemanager.googleapis.com iamcredentials.googleapis.com \
+  sts.googleapis.com run.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com \
+  logging.googleapis.com
 
 step "Image store: $REPOSITORY"
 if ! g artifacts repositories describe "$REPOSITORY" --location "$REGION" >/dev/null 2>&1; then
@@ -51,6 +54,10 @@ cat >"$policy" <<'JSON'
 JSON
 g artifacts repositories set-cleanup-policies "$REPOSITORY" --location "$REGION" --policy "$policy" >/dev/null
 rm -f "$policy"
+# Without --dry-run the policies delete for real; say so if the store is still only rehearsing them.
+if [ "$(g artifacts repositories describe "$REPOSITORY" --location "$REGION" --format='value(cleanupPolicyDryRun)')" = "True" ]; then
+  echo "  ! cleanup policies are in dry-run mode, so old images are not being deleted" >&2
+fi
 
 step "Accounts"
 g iam service-accounts describe "$deployer" >/dev/null 2>&1 \
