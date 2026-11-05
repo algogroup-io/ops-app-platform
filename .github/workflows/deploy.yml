@@ -12,6 +12,8 @@
 #           takes no traffic, checks the revision answers /health with this commit, then
 #           moves traffic to it and checks the live address. If any step fails, the
 #           revision that was serving keeps serving (or is put back, if the switch was made).
+#           It never replaces a newer live version: two quick pushes can finish their checks
+#           out of order, and the older one then stops without changing anything.
 name: Deploy an Ops app
 
 on:
@@ -231,8 +233,34 @@ jobs:
             exit 1
           fi
 
+      - name: Make sure a newer version isn't live already
+        id: order
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          live="$(gcloud run services describe "$SERVICE" --region "$REGION" --format=json 2>/dev/null \
+            | jq -r '[.status.traffic[]? | select(.percent == 100) | .revisionName][0] // empty' || true)"
+          live_commit=""
+          if [ -n "$live" ]; then
+            live_commit="$(gcloud run revisions describe "$live" --region "$REGION" --format='value(metadata.labels.commit-sha)' 2>/dev/null || true)"
+          fi
+          if [ -z "$live_commit" ]; then
+            order="first"
+          elif [ "$live_commit" = "$GITHUB_SHA" ]; then
+            order="identical"
+          else
+            order="$(gh api "repos/$GITHUB_REPOSITORY/compare/$live_commit...$GITHUB_SHA" --jq .status 2>/dev/null || echo unknown)"
+          fi
+          echo "Live now: ${live:-nothing}${live_commit:+ (commit ${live_commit:0:7})}. This commit compared with it: $order."
+          if [ "$order" = "behind" ]; then
+            echo "::notice title=Not deployed: a newer version is live::The live version is commit ${live_commit:0:7}, which comes after ${GITHUB_SHA:0:7}, so this deploy stopped and changed nothing."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "live=${live_commit:0:7}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Push the image
         id: image
+        if: steps.order.outputs.skip != 'true'
         run: |
           gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
           ref="$REGISTRY/$SERVICE:$GITHUB_SHA"
@@ -242,6 +270,7 @@ jobs:
 
       - name: Start the new version beside the live one
         id: revision
+        if: steps.order.outputs.skip != 'true'
         env:
           SECRETS: ${{ steps.settings.outputs.secrets }}
           IMAGE: ${{ steps.image.outputs.digest }}
@@ -287,6 +316,7 @@ jobs:
 
       - name: Check the new version answers with this commit
         id: candidate
+        if: steps.order.outputs.skip != 'true'
         env:
           FIRST: ${{ steps.revision.outputs.first }}
         run: |
@@ -320,6 +350,7 @@ jobs:
 
       - name: Check the live address
         id: live
+        if: steps.order.outputs.skip != 'true'
         env:
           PREVIOUS: ${{ steps.revision.outputs.previous }}
         run: |
@@ -355,9 +386,15 @@ jobs:
           OUTCOME: ${{ steps.live.outcome }}
           FIRST: ${{ steps.revision.outputs.first }}
           NEW_URL: ${{ steps.candidate.outputs.url }}
+          SKIPPED: ${{ steps.order.outputs.skip }}
+          LIVE: ${{ steps.order.outputs.live }}
         run: |
           {
-            if [ "$OUTCOME" = "success" ]; then
+            if [ "$SKIPPED" = "true" ]; then
+              echo "## ⏭ $SERVICE: this commit was not deployed"
+              echo
+              echo "Commit \`$LIVE\` is live and comes after this one (\`${GITHUB_SHA:0:7}\`), so this deploy changed nothing."
+            elif [ "$OUTCOME" = "success" ]; then
               echo "## ✅ $SERVICE is live"
               echo
               echo "| | |"
@@ -365,10 +402,12 @@ jobs:
               echo "| Address | $URL |"
               echo "| Commit | \`${GITHUB_SHA:0:7}\` |"
               echo "| Revision | \`$REVISION\` |"
-              [ -n "$PREVIOUS" ] && echo "| Replaced | \`$PREVIOUS\` |"
+              if [ -n "$PREVIOUS" ]; then echo "| Replaced | \`$PREVIOUS\` |"; fi
               echo "| Image | \`$IMAGE\` |"
               echo
-              [ -n "$PREVIOUS" ] && echo "To undo this deploy: **Actions → Roll back → Run workflow**. It puts \`$PREVIOUS\` back."
+              if [ -n "$PREVIOUS" ]; then
+                echo "To undo this deploy: **Actions → Roll back → Run workflow**. It puts \`$PREVIOUS\` back."
+              fi
             else
               echo "## ❌ $SERVICE was not deployed"
               echo
