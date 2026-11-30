@@ -11,13 +11,13 @@
 #   - ops-apps-runtime, the account every Ops app runs as (no access to anything by default)
 #   - identity pool github-actions + provider github: GitHub proves who it is with a short-lived
 #     token, so no key is stored anywhere. Only jobs in ops-app-platform's own workflows, run
-#     for a repository in algo-tech-projects, are accepted.
+#     for a repository in algogroup-io, are accepted.
 set -euo pipefail
 
 PROJECT=rosetta-ims-prod
 REGION=asia-east2
-GITHUB_ORG=algo-tech-projects
-GITHUB_ORG_ID=326896398  # gh api orgs/algo-tech-projects --jq .id
+GITHUB_ORG=algogroup-io
+GITHUB_ORG_ID=341840301  # gh api orgs/algogroup-io --jq .id
 PLATFORM_REPO="$GITHUB_ORG/ops-app-platform"
 REPOSITORY=ops-apps
 POOL=github-actions

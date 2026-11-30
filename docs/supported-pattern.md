@@ -9,12 +9,12 @@ looked after the same way.
 |---|---|
 | Runs on | **Cloud Run**, Google Cloud project `rosetta-ims-prod` (982891568519), region `asia-east2` (Hong Kong) |
 | Each app is | its own Cloud Run service, named after its repository (`ops-<name>`) |
-| Starts from | [`algo-tech-projects/ops-app-template`](https://github.com/algo-tech-projects/ops-app-template), a GitHub template |
+| Starts from | [`algogroup-io/ops-app-template`](https://github.com/algogroup-io/ops-app-template), a GitHub template |
 | Language | Python 3.12, FastAPI, pages made on the server (no separate front end to build) |
 | Sign-in | the person's **Rosetta login**. Rosetta checks the password; the app keeps only Rosetta's token, in a secure cookie |
 | Data | **Rosetta's API, read-only, as the signed-in person**, so Rosetta's own permissions apply |
 | Deploys when | a push to `main`. Pull requests run the same checks without deploying |
-| Deploys through | GitHub Actions, using the shared workflows in `algo-tech-projects/ops-app-platform` (tag `v1`) |
+| Deploys through | GitHub Actions, using the shared workflows in `algogroup-io/ops-app-platform` (tag `v1`) |
 | Google Cloud access | GitHub proves who it is with a short-lived token (Workload Identity Federation). **No keys are stored** in GitHub or in any repository |
 | Settings | `deploy/app.env` in the app (in Git, so never secrets) |
 | Secrets | `deploy/secrets.env` names a secret in Google Secret Manager; the value never enters Git |
@@ -63,6 +63,6 @@ GitHub's sign-in, because both belong to a project inside the organisation.
 
 | Who | Needs |
 |---|---|
-| Ops colleague building an app | a GitHub account in `algo-tech-projects`, a Rosetta login, Claude Code, and git, `gh` and `uv` (the doctor checks these) |
+| Ops colleague building an app | a GitHub account in `algogroup-io`, a Rosetta login, Claude Code, and git, `gh` and `uv` (the doctor checks these) |
 | Anyone using an app | a Rosetta login |
 | Engineer supporting it | Owner on `rosetta-ims-prod` for the one-time setup and for storing secrets |

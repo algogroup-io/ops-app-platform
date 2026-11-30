@@ -2,7 +2,7 @@
 
 The shared part of Algo's Ops apps: the workflows every app deploys, rolls back and reports
 through, and the one-time Google Cloud setup behind them. Apps themselves start from
-[ops-app-template](https://github.com/algo-tech-projects/ops-app-template).
+[ops-app-template](https://github.com/algogroup-io/ops-app-template).
 
 | | |
 |---|---|
@@ -24,7 +24,7 @@ tag. Nothing about deploying lives in the app, so an improvement here reaches ev
 These workflows deploy every Ops app, so a mistake breaks all of them.
 
 1. Change it on a branch, and point the test app's workflows at that branch. The test app is
-   [ops-platform-canary](https://github.com/algo-tech-projects/ops-platform-canary); nobody uses it.
+   [ops-platform-canary](https://github.com/algogroup-io/ops-platform-canary); nobody uses it.
 2. Deploy that app twice, break a deploy on purpose, and roll back.
 3. Merge, then move the tag: `git tag -f v1 && git push -f origin v1`. Apps pick it up on their
    next run. A change that needs apps to change too gets a new tag (`v2`), not a moved `v1`.

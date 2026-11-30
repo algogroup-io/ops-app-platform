@@ -7,7 +7,7 @@ output of `scripts/doctor.sh`. Both show exactly where things stopped.
 
 | Person | Access | How an engineer grants it |
 |---|---|---|
-| Ops colleague who builds apps | Member of the `algo-tech-projects` GitHub organisation | GitHub → algo-tech-projects → People → Invite member. They accept the email, then run `scripts/doctor.sh --local` |
+| Ops colleague who builds apps | Member of the `algogroup-io` GitHub organisation | GitHub → algogroup-io → People → Invite member. They accept the email, then run `scripts/doctor.sh --local` |
 | | Read access to `ops-app-template` and `ops-app-platform` | The repositories' Settings → Collaborators, role **Read** (not needed if the organisation's base permission is Read) |
 | | A Rosetta login | Rosetta → Users, as for anyone else |
 | | Claude Code, git, the GitHub CLI and uv on their computer | `scripts/doctor.sh --local` names anything missing, with the install line |

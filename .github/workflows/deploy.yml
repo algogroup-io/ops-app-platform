@@ -1,7 +1,7 @@
 # Deploys an Ops app to Cloud Run. Each app calls this from its own
 # .github/workflows/deploy.yml, so nothing about deploying lives in the app.
 #
-# Who can use it: any repository in algo-tech-projects. Google Cloud only gives
+# Who can use it: any repository in algogroup-io. Google Cloud only gives
 # credentials to jobs defined in this repository's workflows (the identity pool
 # checks job_workflow_ref), so an app cannot use the deploy identity for anything
 # except the steps below.
