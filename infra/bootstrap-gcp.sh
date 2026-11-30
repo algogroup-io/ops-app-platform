@@ -11,7 +11,7 @@
 #   - ops-apps-runtime, the account every Ops app runs as (no access to anything by default)
 #   - identity pool github-actions + provider github: GitHub proves who it is with a short-lived
 #     token, so no key is stored anywhere. Only jobs in ops-app-platform's own workflows, run
-#     for a repository in algogroup-io, are accepted.
+#     for a repository in algogroup-io (Ops) or algo-tech-projects (Tech), are accepted.
 set -euo pipefail
 
 PROJECT=rosetta-ims-prod
@@ -19,6 +19,9 @@ REGION=asia-east2
 GITHUB_ORG=algogroup-io
 GITHUB_ORG_ID=341840301  # gh api orgs/algogroup-io --jq .id
 PLATFORM_REPO="$GITHUB_ORG/ops-app-platform"
+# Tech builds its own systems in algo-tech-projects; Google trusts its deploys too.
+TECH_ORG=algo-tech-projects
+TECH_ORG_ID=326896398    # gh api orgs/algo-tech-projects --jq .id
 REPOSITORY=ops-apps
 POOL=github-actions
 PROVIDER=github
@@ -81,7 +84,7 @@ g iam service-accounts add-iam-policy-binding "$runtime" --member "serviceAccoun
   --role roles/iam.serviceAccountUser >/dev/null
 
 step "GitHub's identity pool"
-condition="assertion.repository_owner_id == '$GITHUB_ORG_ID' && assertion.job_workflow_ref.startsWith('$PLATFORM_REPO/.github/workflows/')"
+condition="assertion.repository_owner_id in ['$GITHUB_ORG_ID', '$TECH_ORG_ID'] && (assertion.job_workflow_ref.startsWith('$PLATFORM_REPO/.github/workflows/') || assertion.job_workflow_ref.startsWith('$TECH_ORG/ops-app-platform/.github/workflows/'))"
 mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_owner_id=assertion.repository_owner_id,attribute.job_workflow_ref=assertion.job_workflow_ref,attribute.ref=assertion.ref"
 g iam workload-identity-pools describe "$POOL" --location global >/dev/null 2>&1 \
   || g iam workload-identity-pools create "$POOL" --location global --display-name "GitHub Actions"
@@ -93,8 +96,10 @@ else
     --display-name "GitHub (ops-app-platform)" --issuer-uri "https://token.actions.githubusercontent.com" \
     --attribute-mapping "$mapping" --attribute-condition "$condition"
 fi
-g iam service-accounts add-iam-policy-binding "$deployer" --role roles/iam.workloadIdentityUser \
-  --member "principalSet://iam.googleapis.com/projects/$number/locations/global/workloadIdentityPools/$POOL/attribute.repository_owner_id/$GITHUB_ORG_ID" >/dev/null
+for org_id in "$GITHUB_ORG_ID" "$TECH_ORG_ID"; do
+  g iam service-accounts add-iam-policy-binding "$deployer" --role roles/iam.workloadIdentityUser \
+    --member "principalSet://iam.googleapis.com/projects/$number/locations/global/workloadIdentityPools/$POOL/attribute.repository_owner_id/$org_id" >/dev/null
+done
 
 step "Done. The workflows in .github/workflows/ expect exactly these values:"
 echo "  WORKLOAD_IDENTITY_PROVIDER: projects/$number/locations/global/workloadIdentityPools/$POOL/providers/$PROVIDER"
